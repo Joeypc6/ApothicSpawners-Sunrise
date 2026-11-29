@@ -1,0 +1,33 @@
+{
+  "display": {
+    "icon": {
+      "id": "minecraft:spawner"
+    },
+    "title": {
+      "translate": "advancements.apothic_spawners.spawner"
+    },
+    "description": {
+      "translate": "advancements.apothic_spawners.spawner.desc"
+    },
+    "frame": "task",
+    "background": "apothic_spawners:gui/advancements/backgrounds/apoth"
+  },
+  "criteria": {
+    "spawner": {
+      "trigger": "minecraft:inventory_changed",
+      "conditions": {
+        "items": [
+          {
+            "items": "minecraft:spawner"
+          }
+        ]
+      }
+    }
+  },
+  "requirements": [
+    [
+      "spawner"
+    ]
+  ],
+  "sends_telemetry_event": true
+}

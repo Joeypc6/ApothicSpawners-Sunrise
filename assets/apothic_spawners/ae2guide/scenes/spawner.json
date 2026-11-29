@@ -1,0 +1,1 @@
+{"blocks": [[0, 0, 0, "minecraft:spawner", {}, {"entity": "minecraft:mob_spawner", "nbt": "{SpawnData:{entity:{id:\"minecraft:zombie\"}}}"}], [0, -1, 0, "minecraft:redstone_block"], [2, 0, 0, "minecraft:spawner", {}, {"entity": "minecraft:mob_spawner", "nbt": "{SpawnData:{entity:{id:\"minecraft:pig\"}}}"}], [2, 1, 0, "minecraft:lever", {"face": "floor", "facing": "north"}]]}

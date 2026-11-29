@@ -1,0 +1,13 @@
+{
+  "title": "apothic_spawners.guide.title",
+  "start": "index.md",
+  "recipe_types": ["apothic_spawners:spawner_modifier"],
+  "recipe_layouts": {
+    "apothic_spawners:spawner_modifier": {
+      "machine": "minecraft:spawner",
+      "label": "title.apothic_spawners.spawner",
+      "inputs": ["mainhand", "offhand"],
+      "outputs": []
+    }
+  }
+}
