@@ -1,5 +1,11 @@
 # Apothic Spawners for Sunrise
 
+<p align="center"><img src="docs/images/icon.png" alt="Apothic Spawners icon" width="128"></p>
+
+![A picked-up spawner's tooltip with its stats (hold Shift)](docs/images/1-tooltip.jpg)
+![Jade showing a spawner's stats (hold Ctrl)](docs/images/2-jade.jpg)
+![The W guide's Spawners page](docs/images/3-guide.jpg)
+
 Apothic Spawners 2.0.1 (Shadows_of_Fire, MIT) as a native Sunrise mod: Hooks and Parts only, no mixins and no
 `[[inject]]`. Its logic was checked against the original 2.0.1 release. The recipes, advancements, loot table, tags, textures and language files are the original mod's.
 
