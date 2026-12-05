@@ -18,6 +18,7 @@ mod commands_menu;
 mod config;
 mod items;
 mod jade;
+mod info;
 mod jei;
 mod mobs;
 mod modifiers;
@@ -39,10 +40,6 @@ pub(crate) fn java(s: &str) -> JavaString {
 /// lock (hooks are `&self + Send + Sync`).
 #[derive(Default)]
 pub(crate) struct Shared {
-    /// A spawner item a player is placing: its `block_entity_data`, by player (`use_on`, then `entity_place`).
-    pub placing: Vec<(u128, Compound)>,
-    /// Spawners placed from an item, to take its data at the level tick: dimension, position, data.
-    pub placed: Vec<(String, [i32; 3], Compound)>,
     /// Spawners a spawn egg was used on, to finish at the level tick (`setEntityId`).
     pub eggs: Vec<(String, [i32; 3])>,
     /// A spawner being broken: its block entity data and stats, for its drop.
@@ -53,7 +50,7 @@ pub(crate) struct Shared {
     pub joined: HashMap<u32, i64>,
     /// Entities that left the level this tick, forgotten at its end.
     pub gone: Vec<u32>,
-    /// Last tick's `gone`, forgotten at the end of this tick (a slime may split after the tick it died in).
+    /// Last tick's `gone`, forgotten at the end of this tick (a slime's split now runs after the tick it died in).
     pub gone_prev: Vec<u32>,
     /// Movable mobs whose AI pause was refused while they were held out of the level; paused at the level tick.
     pub to_pause: Vec<u32>,
@@ -125,6 +122,7 @@ impl Hooks for Mod {
     fn register(&self, r: &mut dyn Registrar, _cx: &RegistrationContext) {
         // `/<ns>` commands menu: the client's side of its channel.
         commands_menu::register_payload(r);
+        info::register_payload(r);
         // The attachments (the spawner's stats; the mobs' marks).
         stats::STATS.register(r);
         mobs::register(r);
@@ -146,8 +144,34 @@ impl Hooks for Mod {
         let _ = PARTICLES.set([r.particle_key("minecraft:flame"), r.particle_key("minecraft:large_smoke")]);
     }
 
+    fn add_server_reload_listeners(&self, _context: &dyn ReloadContext, event: &mut AddServerReloadListenersEvent<'_>) {
+        mobs::register_capturing_reload(event.listeners);
+    }
+
     fn tags_updated(&self, _context: &dyn ReloadContext, _event: &mut TagsUpdatedEvent) {
         modifiers::recipes_changed();
+    }
+
+    fn player_logged_in(&self, host: &mut dyn ServerHost, event: &mut PlayerLoggedInEvent<'_>) {
+        if let Some(player) = host.player(event.player) {
+            info::send(host, player);
+        }
+    }
+
+    fn datapack_sync(&self, host: &mut dyn ServerHost, event: &mut DatapackSyncEvent<'_>) {
+        event.recipe_types.push(modifiers::RECIPE_TYPE.to_owned());
+        // Recipe sync is requested before the new reload listeners are published.
+        let uuid = event.player.uuid();
+        let _ = host.schedule_task(1, Box::new(move |host| {
+            if let Some(player) = host.player(uuid) {
+                info::send(host, player);
+            }
+        }));
+    }
+
+    fn client_player_logging_out(&self, host: &mut dyn ClientHost, _event: &mut ClientPlayerLoggingOutEvent) {
+        let _ = host;
+        info::clear();
     }
 
     fn recipes_received(&self, _host: &mut dyn ClientHost, _event: &mut RecipesReceivedEvent<'_>) {
@@ -179,11 +203,6 @@ impl Hooks for Mod {
         }
     }
 
-    fn entity_place(&self, host: &mut dyn ServerHost, event: &mut EntityPlaceEvent) -> Flow {
-        items::placed(host, event);
-        Flow::Continue
-    }
-
     fn right_click_block(&self, host: HostSide, event: &mut RightClickBlockEvent<'_>) -> Flow {
         debug(&format!("right_click_block {:?}", event.click.pos));
         let flow = match &host {
@@ -202,7 +221,6 @@ impl Hooks for Mod {
     }
 
     /// `SpawnerLogicExt`'s `isNearPlayer`, on both sides (sunrise#6105; base newer than ba1f24e).
-    #[cfg(sunrise_next)]
     fn spawner_active(&self, host: &dyn Host, event: &mut SpawnerActiveEvent<'_>) {
         spawner::active(host, event.dimension, event.spawner, &mut event.active);
     }
@@ -217,8 +235,10 @@ impl Hooks for Mod {
         Flow::Continue
     }
 
-    fn entity_leave_level(&self, _host: &mut dyn ServerHost, event: &mut EntityLeaveLevelEvent<'_>) {
-        mobs::left(event.entity);
+    fn entity_leave_level(&self, side: HostSide<'_>, event: &mut EntityLeaveLevelEvent<'_>) {
+        if let HostSide::Server(_) = side {
+            mobs::left(event.entity);
+        }
     }
 
     fn mob_despawn(&self, host: &dyn Host, event: &mut MobDespawnEvent<'_>) {
@@ -255,14 +275,17 @@ impl Hooks for Mod {
         items::tooltip(host, event);
     }
 
+    #[cfg(feature = "jei")]
+    #[subscribe]
+    fn on_jei_plugins(&self, host: &mut dyn ClientHost, event: &mut ::jei::RegisterJeiPluginsEvent) {
+        crate::jei::register(host, event);
+    }
+
     fn client_tick_post(&self, host: &mut dyn ClientHost, _event: &mut ClientTickPostEvent) {
-        // JEI's category and Jade's line, once the client runs (and again after a logout, for the language).
+        // Register Jade's spawner line when the client starts ticking.
         static REGISTERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if !REGISTERED.swap(true, std::sync::atomic::Ordering::Relaxed) {
             debug("client registration");
-            mod_api::if_installed!(host, jei, {
-                crate::jei::register(&*host);
-            });
             mod_api::if_installed!(host, jade, {
                 crate::jade::register();
             });
@@ -311,11 +334,7 @@ impl BlockPart for SpawnerBlock {
 
 #[mod_api::sunrise_part]
 impl ItemPart for SpawnerItem {
-    fn use_on(&self, host: HostSide, event: &mut UseOnEvent<'_>) -> Option<InteractionResult> {
-        // Server-side as before, and never claims the use.
-        if let HostSide::Server(host) = host {
-            items::use_on(host, event);
-        }
-        None
+    fn on_block_placed_by(&self, host: &mut dyn ServerHost, event: &mut OnBlockPlacedByEvent<'_>) {
+        items::placed(host, event);
     }
 }

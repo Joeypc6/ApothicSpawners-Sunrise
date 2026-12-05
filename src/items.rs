@@ -34,7 +34,7 @@ pub(crate) fn spawner_item(host: &dyn Host, mut data: Compound, s: &Stats) -> Op
     for (k, v) in extra {
         data.insert(k, v);
     }
-    data.insert(java("id"), Tag::String(java(SPAWNER)));
+    data.insert(java("id"), Tag::String(java("minecraft:mob_spawner")));
     let mut patch = Compound::new();
     // The fork's client drops `block_entity_data` from the stacks it is sent (horizon-protocol item/skip.rs), so the
     // tooltip reads a copy in `custom_data`, which reaches it.
@@ -66,47 +66,32 @@ fn client_data(stack: &ItemStack) -> Option<Compound> {
 
 // ---- Placing (setPlacedBy: `data.loadInto(spawner)` for any player, not only operators).
 
-/// `use_on` of a spawner item (where `BlockItem.place` starts): its data, kept for the placement that follows.
-pub(crate) fn use_on(host: &mut dyn ServerHost, event: &UseOnEvent<'_>) {
-    let _ = host;
-    let Some(data) = item_data(event.stack) else { return };
-    let player = event.player;
-    with_state(|s| {
-        s.placing.retain(|(p, _)| *p != player);
-        s.placing.push((player, data));
-    });
-}
-
-/// `entity_place`: the spawner a player puts down takes the data its item had, once it stands (the level tick).
-pub(crate) fn placed(host: &mut dyn ServerHost, event: &EntityPlaceEvent) {
-    let Some(placer) = event.placer else { return };
+/// Restore the data from the exact stack that successfully placed this spawner.
+pub(crate) fn placed(host: &mut dyn ServerHost, event: &OnBlockPlacedByEvent<'_>) {
     if event.state.block().id(host) != Some(SPAWNER) {
         return;
     }
-    let Some(uuid) = placer.uuid(host) else { return };
-    let Some(level) = placer.level(host) else { return };
-    let Some(dim) = level.dimension().id(host).map(str::to_owned) else { return };
-    let pos = [event.pos.x, event.pos.y, event.pos.z];
-    with_state(|s| {
-        if let Some(i) = s.placing.iter().position(|(p, _)| *p == uuid) {
-            let (_, data) = s.placing.remove(i);
-            s.placed.push((dim, pos, data));
-        }
-    });
+    let Some(mut data) = item_data(event.stack) else { return };
+    let Some(dim) = event.level.dimension().id(host).map(str::to_owned) else { return };
+    let pos = event.pos;
+    let Some(be) = stats::spawner_at(host, event.level, pos) else { return };
+    let mut s = Stats::from_nbt(&data, stats::field(&data, "RequiredPlayerRange"));
+    s.unstable = -1;
+    s.captured = None;
+    for k in ["stats", "modified", "hz_range", "hz_applied", "unstable_ticks", "captured_spawn_data", "id", "x", "y", "z"] {
+        data.remove(&java(k));
+    }
+    let _ = be.merge_data(host, data);
+    s.applied = i32::MIN;
+    stats::sync_range(host, be, &mut s);
+    let plain = !s.modified && s == Stats { applied: s.applied, ..Stats::for_range(s.range) };
+    stats::set(host, &dim, pos, (!plain).then_some(s));
 }
 
-/// The level tick: placed spawners take their item's fields and stats; spawn eggs' spawners their single potential.
-pub(crate) fn finish_placing(host: &mut dyn ServerHost, level: LevelRef) {
+/// Finish setting the spawner's single potential when a spawn egg was used.
+pub(crate) fn finish_spawn_eggs(host: &mut dyn ServerHost, level: LevelRef) {
     let Some(dim) = level.dimension().id(host).map(str::to_owned) else { return };
-    let (placed, eggs) = with_state(|s| {
-        let mut placed = Vec::new();
-        s.placed.retain(|(d, p, data)| {
-            let here = *d == dim;
-            if here {
-                placed.push((*p, data.clone()));
-            }
-            !here
-        });
+    let eggs = with_state(|s| {
         let mut eggs = Vec::new();
         s.eggs.retain(|(d, p)| {
             let here = *d == dim;
@@ -115,24 +100,10 @@ pub(crate) fn finish_placing(host: &mut dyn ServerHost, level: LevelRef) {
             }
             !here
         });
-        (placed, eggs)
+        eggs
     });
     for pos in eggs {
         crate::spawner::egg_used(host, level, pos);
-    }
-    for (pos, mut data) in placed {
-        let Some(be) = stats::spawner_at(host, level, pos) else { continue };
-        let mut s = Stats::from_nbt(&data, stats::field(&data, "RequiredPlayerRange"));
-        s.unstable = -1;
-        s.captured = None;
-        for k in ["stats", "modified", "hz_range", "hz_applied", "unstable_ticks", "captured_spawn_data", "id", "x", "y", "z"] {
-            data.remove(&java(k));
-        }
-        let _ = be.merge_data(host, data);
-        s.applied = i32::MIN;
-        stats::sync_range(host, level, be, pos, &mut s);
-        let plain = !s.modified && s == Stats { applied: s.applied, ..Stats::for_range(s.range) };
-        stats::set(host, &dim, pos, (!plain).then_some(s));
     }
 }
 
@@ -189,16 +160,31 @@ const CREATURE: &[&str] = &[
     "skeleton_horse", "zombie_horse", "allay", "happy_ghast",
 ];
 
-/// The kind's `MobCategory` from its type alone (`EntityTypeKey::category`, sunrise#6094; base newer than ba1f24e).
-#[cfg(sunrise_next)]
+/// The kind's `MobCategory` from its type alone (`EntityTypeKey::category`, sunrise#6094).
 fn type_category(host: &dyn Host, kind: &str) -> Option<MobCategory> {
-    resolved_entity_type_key(kind)?.category(host)
+    // `resolved_entity_type_key` went crate-private on main. `entity_type_keys` lists the types in
+    // `BuiltInRegistries.ENTITY_TYPE` order, so a type's protocol id is its index there.
+    use std::sync::OnceLock;
+    static KEYS: OnceLock<Vec<EntityTypeKey>> = OnceLock::new();
+    let keys = match KEYS.get() {
+        Some(k) => k,
+        None => {
+            let k = host.entity_type_keys();
+            if k.is_empty() {
+                return None; // registry not ready yet: don't cache an empty list
+            }
+            KEYS.get_or_init(|| k)
+        }
+    };
+    let reg = Identifier::parse("minecraft:entity_type").ok()?;
+    let name = if kind.contains(':') { Identifier::parse(kind).ok()? } else { Identifier::parse(&format!("minecraft:{kind}")).ok()? };
+    let id = host.registry_protocol_id(&reg, &name)?;
+    let key = keys.get(usize::try_from(id).ok()?)?;
+    key.category(host)
 }
 
-/// A kind of `MobCategory.MONSTER`: from its type where the base can say (`sunrise_next`), else the vanilla list
-/// (ba1f24e has a category only for a live entity).
+/// A kind of `MobCategory.MONSTER`: from its type, else (a type with no category) the vanilla list.
 pub(crate) fn is_monster(host: &dyn Host, kind: &str) -> bool {
-    #[cfg(sunrise_next)]
     if let Some(c) = type_category(host, kind) {
         return c == MobCategory::Monster;
     }
@@ -210,7 +196,6 @@ pub(crate) fn is_monster(host: &dyn Host, kind: &str) -> bool {
 /// mobs blue, the rest white (the vanilla kinds are listed above).
 fn category_colour(host: &dyn Host, kind: &str) -> u32 {
     // The tooltip's colours are packed A, B, G, R (0xAABBGGRR).
-    #[cfg(sunrise_next)]
     if let Some(c) = type_category(host, kind) {
         return match c {
             MobCategory::Monster => 0xFF55_55FF,

@@ -7,14 +7,16 @@ use crate::stats::{self, Stats};
 use crate::att::Att;
 use crate::{Rand, with_state};
 use mod_api::*;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, LazyLock};
 
 /// `getPersistentData().putBoolean("apotheosis:movable", true)`.
 pub(crate) static MOVABLE: Att<bool> = Att::new(|| flag_attachment("apothic_spawners:movable"));
 /// `getPersistentData().putInt("apothic_spawners:echoing", n)`.
 pub(crate) static ECHOING: Att<i32> = Att::new(|| {
     AttachmentDescriptor::new("apothic_spawners:echoing", || 0).serialize(AttachmentCodec {
-        encode: |v| Ok([(crate::java("echoing"), Tag::Int(*v))].into()),
-        decode: |c| Ok(stats::number(c.get(&crate::java("echoing"))).map_or(0, |v| v as i32)),
+        encode: |v, _| Ok(Some([(crate::java("echoing"), Tag::Int(*v))].into())),
+        decode: |c, _| Ok(stats::number(c.get(&crate::java("echoing"))).map_or(0, |v| v as i32)),
     })
 });
 /// The mob came from a spawner (Java reads `Mob.getSpawnType()`, which NeoForge saves with the mob).
@@ -22,8 +24,8 @@ pub(crate) static FROM_SPAWNER: Att<bool> = Att::new(|| flag_attachment("apothic
 
 fn flag_attachment(id: &'static str) -> AttachmentDescriptor<bool> {
     AttachmentDescriptor::new(id, || false).serialize(AttachmentCodec {
-        encode: |v| Ok([(crate::java("value"), Tag::Byte(i8::from(*v)))].into()),
-        decode: |c| Ok(stats::number(c.get(&crate::java("value"))).is_some_and(|v| v != 0.0)),
+        encode: |v, _| Ok(Some([(crate::java("value"), Tag::Byte(i8::from(*v)))].into())),
+        decode: |c, _| Ok(stats::number(c.get(&crate::java("value"))).is_some_and(|v| v != 0.0)),
     })
 }
 
@@ -249,14 +251,14 @@ pub(crate) fn drops(host: &mut dyn ServerHost, event: &mut LivingDropsEvent<'_>)
         }
         crate::debug(&format!("echo rolls {rolled}/{echoes}"));
     }
-    // Capturing: `EnchantmentHelper.getHighestLevel(weapon, CAPTURING)`: level x the effect's 0.005.
+    // Capturing: the weapon's enchantment level times the rate in the active enchantment definition.
     let Some(weapon) = weapon else { return };
-    let Some(effect) = EnchantmentEffect::new("apothic_spawners:capturing") else { return };
+    let Some(effect) = EnchantmentEffect::new(CAPTURING) else { return };
     if !ItemResource::of(&weapon).has_enchantment_effect(host, effect) || blacklisted(host, event.kind) {
         return;
     }
-    let level_of = crate::items::enchantment_level(&weapon, "apothic_spawners:capturing");
-    if r.next() >= f64::from(level_of) * f64::from(CAPTURING_PER_LEVEL) {
+    let level_of = crate::items::enchantment_level(&weapon, CAPTURING);
+    if r.next() >= f64::from(level_of) * f64::from(capturing_rate(host)) {
         return;
     }
     let Ok(egg) = Identifier::parse(&format!("{}_spawn_egg", event.kind)) else { return };
@@ -267,8 +269,36 @@ pub(crate) fn drops(host: &mut dyn ServerHost, event: &mut LivingDropsEvent<'_>)
     }
 }
 
-/// The value of `apothic_spawners:capturing` in `data/apothic_spawners/enchantment/capturing.json`.
-const CAPTURING_PER_LEVEL: f32 = 0.005;
+pub(crate) const CAPTURING: &str = "apothic_spawners:capturing";
+const DEFAULT_CAPTURING_RATE: f32 = 0.005;
+static CAPTURING_RATE: LazyLock<ListenerKey<CapturingRate>> =
+    LazyLock::new(|| ListenerKey::new(Identifier::parse(CAPTURING).unwrap()));
+
+struct CapturingRate(Arc<AtomicU32>);
+
+impl ServerReloadListener for CapturingRate {
+    fn prepare(&self, context: &ServerReloadContext) -> Result<Box<dyn FnOnce() + Send>, ReloadResourceError> {
+        let rate = context.read(CAPTURING_RATE.id())
+            .and_then(|bytes| mod_api::serde_json::from_slice::<mod_api::serde_json::Value>(bytes).ok())
+            .and_then(|definition| definition["effects"][CAPTURING].as_f64())
+            .map_or(DEFAULT_CAPTURING_RATE, |rate| rate as f32);
+        let published = self.0.clone();
+        Ok(Box::new(move || published.store(rate.to_bits(), Ordering::Relaxed)))
+    }
+}
+
+pub(crate) fn register_capturing_reload(listeners: &mut dyn ServerReloadListeners) {
+    let Ok(converter) = FileToIdConverter::json("enchantment") else { return };
+    let rate = Arc::new(CapturingRate(Arc::new(AtomicU32::new(DEFAULT_CAPTURING_RATE.to_bits()))));
+    if let Err(error) = listeners.add_retained_listener(&CAPTURING_RATE, converter, rate) {
+        eprintln!("[apothic_spawners] Could not register Capturing data listener: {error:?}");
+    }
+}
+
+pub(crate) fn capturing_rate(host: &dyn ServerHost) -> f32 {
+    host.reload_resources().listener(&CAPTURING_RATE)
+        .map_or(DEFAULT_CAPTURING_RATE, |rate| f32::from_bits(rate.0.load(Ordering::Relaxed)))
+}
 
 /// `ASEvents.handleEchoingXp`: experience x (1 + echoes).
 pub(crate) fn experience(host: &mut dyn ServerHost, event: &mut LivingExperienceDropEvent<'_>) {

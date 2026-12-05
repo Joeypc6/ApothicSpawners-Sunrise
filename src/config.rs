@@ -1,6 +1,6 @@
 //! `ASConfig`: the Java mod's file and keys, at `config/apotheosis/apothic_spawners.cfg`, read once; a missing file is
-//! written with the defaults. Every value is the server's (Silk Level is also sent to clients in Java, for JEI's
-//! text, which this port has no use for).
+//! written with the defaults. Every value is the server's, and the Silk Touch level is also sent for JEI's
+//! Information card.
 
 use mod_api::*;
 use std::sync::OnceLock;

@@ -69,10 +69,16 @@ pub(crate) fn recipes_changed() {
     RECIPE_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// The modifiers in force, parsed again only when the data changed (a load or `/reload`), in `findMatch`'s order:
-/// those that also need an off-hand item first. The host answers each `recipes_of_type` with a new copy, so the
-/// key is the data load, not the table's address; an empty table (no world yet) is not kept.
-pub(crate) fn all(host: &dyn Host) -> Arc<Vec<Modifier>> {
+fn ordered_modifiers(recipes: &[Recipe]) -> Vec<Modifier> {
+    let mut list: Vec<Modifier> = recipes.iter().filter_map(parse).collect();
+    list.sort_by(|a, b| a.id.cmp(&b.id));
+    list.sort_by_key(|m| m.off.is_none());
+    list
+}
+
+/// The client's modifier table for click prediction and JEI. The host returns a new table on each read.
+/// Keep the parsed copy until the data changes, and do not keep an empty table from outside a world.
+pub(crate) fn client_modifiers(host: &dyn Host) -> Arc<Vec<Modifier>> {
     static CACHE: Mutex<Option<(usize, Arc<Vec<Modifier>>)>> = Mutex::new(None);
     let key = RECIPE_GEN.load(std::sync::atomic::Ordering::Relaxed);
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -82,10 +88,7 @@ pub(crate) fn all(host: &dyn Host) -> Arc<Vec<Modifier>> {
         return list.clone();
     }
     let table = host.recipes_of_type(RECIPE_TYPE);
-    let mut list: Vec<Modifier> = table.iter().filter_map(parse).collect();
-    list.sort_by(|a, b| a.id.cmp(&b.id));
-    list.sort_by_key(|m| m.off.is_none());
-    let list = Arc::new(list);
+    let list = Arc::new(ordered_modifiers(&table));
     if !table.is_empty() {
         *cache = Some((key, list.clone()));
     }
@@ -168,7 +171,7 @@ pub(crate) fn client_claims(host: &dyn Host, click: &BlockClick<'_>) -> Option<I
     if stack.item().id(host).and_then(crate::spawner::egg_kind).is_some() {
         return None;
     }
-    all(host).iter().any(|m| ingredient_test(host, &m.main, Some(stack))).then_some(InteractionResult::Success)
+    client_modifiers(host).iter().any(|m| ingredient_test(host, &m.main, Some(stack))).then_some(InteractionResult::Success)
 }
 
 /// `ApothSpawnerBlock.useItemOn` with a modifier: the server finds the match for the clicking hand's stack and the
@@ -183,7 +186,9 @@ pub(crate) fn use_on_spawner(host: &mut dyn ServerHost, click: &BlockClick<'_>) 
     let stack = living.with_hand_item(host, click.hand, |stack| stack.project()).flatten();
     let other_hand = if click.hand == Hand::Main { Hand::Off } else { Hand::Main };
     let other = living.with_hand_item(host, other_hand, |stack| stack.project()).flatten();
-    let list = all(host);
+    // The server's current datapacks decide the interaction. In single-player, the client can
+    // predict from a different recipe table before the server sees the same click.
+    let list = ordered_modifiers(&host.recipes_of_type(RECIPE_TYPE));
     let m = list
         .iter()
         .find(|m| ingredient_test(host, &m.main, stack.as_ref()) && m.off.as_deref().is_none_or(|o| ingredient_test(host, o, other.as_ref())))?;
@@ -217,7 +222,7 @@ pub(crate) fn use_on_spawner(host: &mut dyn ServerHost, click: &BlockClick<'_>) 
         stats::write_fields(host, be, &fields);
     }
     stats.applied = i32::MIN;
-    stats::sync_range(host, level, be, pos, &mut stats);
+    stats::sync_range(host, be, &mut stats);
     let dim = level.dimension().id(host).unwrap_or_default().to_owned();
     stats::set(host, &dim, pos, Some(stats.clone()));
     // ModifierTrigger.trigger, for every criterion of the trigger the player hasn't been granted.

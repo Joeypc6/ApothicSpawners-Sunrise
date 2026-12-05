@@ -62,30 +62,11 @@ impl Stats {
         Stats { range, applied: range, ..Stats::default() }
     }
 
-    /// `isActivated` as the vanilla field: -1 any player distance, 0 never, else the range. With `spawner_active`
-    /// (`sunrise_next`) the field keeps the real range and [`Stats::active`] answers instead.
-    #[cfg(sunrise_next)]
-    pub fn activation(&self, _powered: bool) -> i32 {
-        self.range
-    }
-
-    /// `isActivated` as the vanilla field: -1 any player distance, 0 never, else the range.
-    #[cfg(not(sunrise_next))]
-    pub fn activation(&self, powered: bool) -> i32 {
-        if self.unstable >= 0 || (self.flag("redstone_control") && !powered) {
-            0
-        } else if self.flag("ignore_players") {
-            -1
-        } else {
-            self.range
-        }
-    }
-
+    /// The vanilla `RequiredPlayerRange` field keeps the real range; `spawner_active` asks [`Stats::active`].
     /// `ApothSpawnerLogic.isNearPlayer` (`SpawnerLogicExt`): an unstable spawner, or one under Redstone Control
     /// without a signal, is idle; Ignore Players makes it active with no one near; else vanilla's `near`.
-    #[cfg_attr(not(sunrise_next), allow(dead_code))]
-    pub fn active(&self, near: bool, powered: bool) -> bool {
-        if self.unstable >= 0 || (self.flag("redstone_control") && !powered) {
+    pub fn active(&self, near: bool, powered: impl FnOnce() -> bool) -> bool {
+        if self.unstable >= 0 || (self.flag("redstone_control") && !powered()) {
             false
         } else if self.flag("ignore_players") {
             true
@@ -163,7 +144,7 @@ pub(crate) fn number(t: Option<&Tag>) -> Option<f64> {
 /// The spawner's attachment: saved with its block entity, never sent to clients (the server answers what they ask).
 pub(crate) static STATS: crate::att::Att<Stats> = crate::att::Att::new(|| {
     AttachmentDescriptor::new("apothic_spawners:spawner", Stats::default)
-        .serialize(AttachmentCodec { encode: |s| Ok(s.to_nbt()), decode: |c| Ok(Stats::from_nbt(c, None)) })
+        .serialize(AttachmentCodec { encode: |s, _| Ok(Some(s.to_nbt())), decode: |c, _| Ok(Stats::from_nbt(c, None)) })
 });
 
 pub(crate) fn holder(pos: [i32; 3]) -> Holder {
@@ -206,37 +187,27 @@ pub(crate) fn read(dim: &str, pos: [i32; 3]) -> Option<Stats> {
     mirror(|m| m.get(&(dim.to_owned(), pos)).cloned())
 }
 
-/// The spawner with stats in `dim` nearest to `at` whose spawn box can hold it: within 32 blocks across and one
-/// block up or down (`BaseSpawner.serverTick` picks `y + random(3) - 1`, x and z within the spawn range).
-pub(crate) fn near(dim: &str, at: [i32; 3]) -> Option<Stats> {
-    mirror(|m| {
-        m.iter()
-            .filter(|((d, p), _)| d == dim && (p[1] - at[1]).abs() <= 1 && (p[0] - at[0]).abs() <= 32 && (p[2] - at[2]).abs() <= 32)
-            .min_by_key(|((_, p), _)| (p[0] - at[0]).pow(2) + (p[2] - at[2]).pow(2))
-            .map(|(_, s)| s.clone())
-    })
-}
-
 /// The level tick: the copy of this level's spawners, from their attachments (an attachment query: only spawners
 /// with stats). Rows are cloned only when new or changed.
-pub(crate) fn refresh(host: &dyn Host, dim: &str) {
-    let mut seen = Vec::new();
+pub(crate) fn refresh(host: &dyn Host, dim: &str, mut visit: impl FnMut(BlockEntityRef, [i32; 3], &Stats)) {
+    let mut seen = std::collections::HashSet::new();
     for_each(host, |be, value| {
         let Some(pos) = be.position(host) else { return };
-        seen.push(pos);
+        seen.insert(pos);
         mirror(|m| {
             let key = (dim.to_owned(), pos);
             if m.get(&key) != Some(value) {
                 m.insert(key, value.clone());
             }
         });
+        visit(be, pos, value);
     });
     mirror(|m| m.retain(|(d, p), _| d != dim || seen.contains(p)));
 }
 
 /// Each block entity of this level with stats (an attachment query), with its stats lent for the call. A row that
 /// fails to read is skipped; a refusal of the whole cursor ends the walk.
-pub(crate) fn for_each(host: &dyn Host, mut f: impl FnMut(BlockEntityRef, &Stats)) {
+fn for_each(host: &dyn Host, mut f: impl FnMut(BlockEntityRef, &Stats)) {
     let Some(key) = STATS.key() else { return };
     let Ok(query) = host.query(key) else { return };
     let Ok(scope) = host.attachment_read_scope() else { return };
@@ -283,9 +254,8 @@ pub(crate) fn write_fields(host: &mut dyn ServerHost, be: BlockEntityRef, fields
 
 /// Puts the activation the stats call for into the vanilla `RequiredPlayerRange`, when it isn't there already.
 /// True when it wrote (the stats' `applied` changed: save them).
-pub(crate) fn sync_range(host: &mut dyn ServerHost, level: LevelRef, be: BlockEntityRef, pos: [i32; 3], stats: &mut Stats) -> bool {
-    let powered = level.has_neighbor_signal(host, pos);
-    let want = stats.activation(powered);
+pub(crate) fn sync_range(host: &mut dyn ServerHost, be: BlockEntityRef, stats: &mut Stats) -> bool {
+    let want = stats.range;
     if want == stats.applied {
         return false;
     }
@@ -325,29 +295,37 @@ mod tests {
     #[test]
     fn activation_follows_the_flags() {
         let mut s = Stats::default();
-        assert!(s.active(true, false) && !s.active(false, false), "vanilla's answer without flags");
+        assert!(s.active(true, || panic!("plain spawners do not read the signal")));
+        assert!(!s.active(false, || panic!("plain spawners do not read the signal")));
         *s.flag_mut("ignore_players").unwrap() = true;
-        assert!(s.active(false, false), "Ignore Players is active with no one near");
+        assert!(s.active(false, || false), "Ignore Players is active with no one near");
         *s.flag_mut("redstone_control").unwrap() = true;
-        assert!(!s.active(true, false) && s.active(false, true), "Redstone Control idles without a signal");
+        assert!(!s.active(true, || false) && s.active(false, || true), "Redstone Control idles without a signal");
         s.unstable = 5;
-        assert!(!s.active(true, true), "an unstable spawner is idle");
+        assert!(!s.active(true, || panic!("unstable spawners do not read the signal")), "an unstable spawner is idle");
     }
 
     #[test]
-    fn placement_finds_the_nearest_spawner_whose_box_holds_the_spot() {
+    fn placement_uses_the_ticking_spawner_never_a_neighbour() {
+        use crate::spawner::{set_ticking, ticking_stats};
         clear();
         let mut a = Stats::default();
         a.flags[1] = true;
         let b = Stats::default();
         mirror(|m| {
             m.insert(("test:dim".into(), [0, 64, 0]), a.clone());
-            m.insert(("test:dim".into(), [40, 64, 0]), b.clone());
+            m.insert(("test:dim".into(), [4, 64, 0]), b.clone());
         });
-        assert_eq!(near("test:dim", [3, 65, 2]).map(|s| s.flag("ignore_conditions")), Some(true));
-        assert_eq!(near("test:dim", [37, 63, 0]).map(|s| s.flag("ignore_conditions")), Some(false));
-        assert!(near("test:dim", [3, 67, 2]).is_none(), "two blocks up is outside every spawn box");
-        assert!(near("other:dim", [3, 65, 2]).is_none());
+        set_ticking(Some(("test:dim".into(), [4, 64, 0])));
+        assert_eq!(ticking_stats("test:dim", [1, 65, 0]).map(|s| s.flag("ignore_conditions")), Some(false), "the plain one ticks");
+        set_ticking(Some(("test:dim".into(), [0, 64, 0])));
+        assert_eq!(ticking_stats("test:dim", [3, 65, 2]).map(|s| s.flag("ignore_conditions")), Some(true));
+        assert!(ticking_stats("test:dim", [3, 67, 2]).is_none(), "two blocks up is outside the spawn box");
+        assert!(ticking_stats("other:dim", [3, 65, 2]).is_none());
+        set_ticking(Some(("test:dim".into(), [9, 64, 9])));
+        assert!(ticking_stats("test:dim", [9, 64, 9]).is_none(), "a spawner without stats has none");
+        set_ticking(None);
+        assert!(ticking_stats("test:dim", [1, 64, 0]).is_none(), "a minecart has none");
         clear();
     }
 }

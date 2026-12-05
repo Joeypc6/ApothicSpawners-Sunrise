@@ -14,15 +14,13 @@ use mod_api::*;
 /// unstable spawner down to its burst.
 pub(crate) fn level_tick(host: &mut dyn ServerHost, level: LevelRef) {
     let Some(dim) = level.dimension().id(host).map(str::to_owned) else { return };
-    stats::refresh(host, &dim);
     let mut work = Vec::new();
-    stats::for_each(host, |be, s| {
-        if s.unstable >= 0 || s.flag("redstone_control") {
-            work.push((be, s.clone()));
+    stats::refresh(host, &dim, |be, pos, s| {
+        if s.unstable >= 0 || (s.flag("redstone_control") && s.range != s.applied) {
+            work.push((be, pos, s.clone()));
         }
     });
-    for (be, mut s) in work {
-        let Some(pos) = be.position(host) else { continue };
+    for (be, pos, mut s) in work {
         if s.unstable >= 0 {
             unstable_particles(host, level, pos);
             // `if (unstableTicks-- == 0) detonateUnstable`.
@@ -35,25 +33,29 @@ pub(crate) fn level_tick(host: &mut dyn ServerHost, level: LevelRef) {
             stats::set(host, &dim, pos, Some(s));
             continue;
         }
-        if stats::sync_range(host, level, be, pos, &mut s) {
+        if stats::sync_range(host, be, &mut s) {
             stats::set(host, &dim, pos, Some(s));
         }
     }
     // Spawners placed from an item this tick get their data (`setPlacedBy`).
-    crate::items::finish_placing(host, level);
+    crate::items::finish_spawn_eggs(host, level);
 }
 
 /// `spawner_active`: a spawner block with stats answers `ApothSpawnerLogic.isNearPlayer` (Ignore Players, Redstone
 /// Control, instability) from the stats mirror, which the level tick keeps; vanilla's answer stands otherwise. A
 /// client that shares the mirror with its integrated server answers the same; a client of a remote server has no
 /// mirror and keeps vanilla's answer (its spinning mob and particles only).
-#[cfg(sunrise_next)]
 pub(crate) fn active(host: &dyn Host, dimension: &str, spawner: Spawner, active: &mut bool) {
+    // The engine asks this right before the same spawner's spawn attempts, on the same thread: the placement check
+    // that follows belongs to this spawner (Java's `SpawnerLogicExt` asks its own stats).
+    set_ticking(match spawner {
+        Spawner::Block { pos } => Some((dimension.to_owned(), [pos.x, pos.y, pos.z])),
+        _ => None,
+    });
     let Spawner::Block { pos } = spawner else { return };
     let pos = [pos.x, pos.y, pos.z];
     let Some(s) = stats::read(dimension, pos) else { return };
-    let powered = host.level(dimension).is_some_and(|l| l.has_neighbor_signal(host, pos));
-    *active = s.active(*active, powered);
+    *active = s.active(*active, || host.level(dimension).is_some_and(|l| l.has_neighbor_signal(host, pos)));
 }
 
 /// The client tick's unstable effect (eight flames and eight large smokes a tick, scattered and thrown), sent by the
@@ -156,7 +158,7 @@ pub(crate) fn explosion(host: &mut dyn ServerHost, dimension: &str, blocks: &mut
             },
         };
         s.unstable = 60;
-        stats::sync_range(host, level, be, pos, &mut s);
+        stats::sync_range(host, be, &mut s);
         stats::set(host, dimension, pos, Some(s));
     }
 }
@@ -173,16 +175,14 @@ pub(crate) fn placement_check(host: &dyn Host, event: &mut MobSpawnPlacementChec
     if event.reason != SpawnReason::Spawner {
         return;
     }
-    // The hook no longer names the spawner: the one this spot belongs to is the nearest spawner with stats in this
-    // dimension whose spawn box (a spawn range of at most 32 out, one block up or down) holds the spot.
+    // The hook names no spawner: it is the one whose `spawner_active` the engine asked just before its attempts.
     let at = [event.pos.x, event.pos.y, event.pos.z];
-    let Some(s) = stats::near(event.dimension, at) else { return };
+    let Some(s) = ticking_stats(event.dimension, at) else { return };
     crate::debug(&format!("placement {} default {}", event.kind, event.default_result));
     if s.flag("ignore_conditions") {
         *event.result = SpawnCheck::Succeed;
         return;
     }
-    #[cfg(sunrise_6042)]
     if s.flag("ignore_light") && !event.default_result {
         // `SpawnerLogicExt`'s lying level: the type's rule again at every light level 0..15 (`LightOverride::Any`).
         // The call asks this hook once per level tried; those nested asks keep their answer (`IN_LIGHT_CHECK`).
@@ -196,17 +196,16 @@ pub(crate) fn placement_check(host: &dyn Host, event: &mut MobSpawnPlacementChec
             Ok(true) => *event.result = SpawnCheck::Succeed,
             Ok(false) => {}
             // Refused (a nested check, a level not in place): the fallback below.
-            Err(_) => return light_fallback(host, event),
+            Err(_) => return light_fallback(host, event, &s),
         }
         return;
     }
-    light_fallback(host, event);
+    light_fallback(host, event, &s);
 }
 
 /// Ignore Light without a light override: an animal (`Animal.checkAnimalSpawnRules`: the ground and the light)
 /// passes when the ground below is `#minecraft:animals_spawnable_on`; other kinds keep vanilla's answer.
-fn light_fallback(host: &dyn Host, event: &mut MobSpawnPlacementCheckEvent<'_>) {
-    let Some(s) = stats::near(event.dimension, [event.pos.x, event.pos.y, event.pos.z]) else { return };
+fn light_fallback(host: &dyn Host, event: &mut MobSpawnPlacementCheckEvent<'_>, s: &Stats) {
     if s.flag("ignore_light") && !event.default_result && is_animal(event.kind) {
         let below = [event.pos.x, event.pos.y - 1, event.pos.z];
         let tags = host.tags();
@@ -220,10 +219,28 @@ fn light_fallback(host: &dyn Host, event: &mut MobSpawnPlacementCheckEvent<'_>) 
     }
 }
 
-#[cfg(sunrise_6042)]
 thread_local! {
     /// True while `placement_check` asks `check_spawn_rules` with any light, so its nested asks don't recurse.
     static IN_LIGHT_CHECK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The spawner block whose tick is running on this thread (`spawner_active` comes first), or `None` for a
+    /// spawner minecart.
+    static TICKING: std::cell::RefCell<Option<(String, [i32; 3])>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The spawner block whose tick starts now on this thread (`None`: a minecart).
+pub(crate) fn set_ticking(spawner: Option<(String, [i32; 3])>) {
+    TICKING.set(spawner);
+}
+
+/// The stats of the spawner ticking now, if the spot `at` lies in its spawn box (at most 32 across, one block up or
+/// down: `BaseSpawner.serverTick` picks `y + random(3) - 1`). A plain spawner, a minecart, or a check from anywhere
+/// else has none, so it keeps vanilla's answer and never borrows a neighbour's modifiers.
+pub(crate) fn ticking_stats(dim: &str, at: [i32; 3]) -> Option<Stats> {
+    let (d, p) = TICKING.with_borrow(Clone::clone)?;
+    if d != dim || (p[1] - at[1]).abs() > 1 || (p[0] - at[0]).abs() > 32 || (p[2] - at[2]).abs() > 32 {
+        return None;
+    }
+    stats::read(dim, p)
 }
 
 /// The vanilla kinds whose spawn predicate is `Animal.checkAnimalSpawnRules`.
@@ -235,23 +252,99 @@ fn is_animal(kind: &str) -> bool {
     )
 }
 
-/// `checkSpawnPositionSpawner`: `mob.checkSpawnObstruction` and, unless Ignore Conditions (or custom spawn rules),
-/// `mob.checkSpawnRules`. The hook answers both together; Ignore Conditions and Ignore Light (whose lying level
-/// makes `checkSpawnRules`' light read pass) succeed for a spot free of fluid, and a spot with fluid keeps vanilla's
-/// answer, which then checks the obstruction itself.
+/// `checkSpawnPositionSpawner`: `mob.checkSpawnObstruction(level) && (customRules || ignoreConditions ||
+/// mob.checkSpawnRules(level))`. The hook answers both halves together, so for Ignore Conditions (and Ignore Light,
+/// whose lying level makes `checkSpawnRules`' light read pass) this answers the obstruction half itself, class by
+/// class as the engine does (`spawn_selection::spawn_obstruction`), and skips the rules half.
 pub(crate) fn position_check(host: &dyn Host, event: &mut MobSpawnPositionCheckEvent<'_>) {
     let Some(Spawner::Block { pos }) = event.spawner else { return };
     let Some(s) = stats::read(event.dimension, [pos.x, pos.y, pos.z]) else { return };
     if !(s.flag("ignore_conditions") || s.flag("ignore_light")) {
         return;
     }
-    let at = event.pos;
-    let feet = [at[0].floor() as i32, at[1].floor() as i32, at[2].floor() as i32];
-    let wet = |p: [i32; 3]| event.level.fluid_state(host, p).is_some_and(|f| !f.is_empty());
-    if !wet(feet) && !wet([feet[0], feet[1] + 1, feet[2]]) {
-        *event.result = SpawnCheck::Succeed;
+    *event.result = if spawn_obstruction(host, event.level, event.kind, event.pos) { SpawnCheck::Succeed } else { SpawnCheck::Fail };
+    crate::debug(&format!("position {} {:?} -> {:?}", event.kind, event.pos, event.result));
+}
+
+/// Each class's `checkSpawnObstruction` for a fresh `kind` standing at `at`, in its type's box.
+fn spawn_obstruction(host: &dyn Host, level: LevelRef, kind: &str, at: [f64; 3]) -> bool {
+    let Some(d) = host.entity_type_dimensions(kind) else { return true };
+    // `EntityDimensions.makeBoundingBox`: the half width is a float.
+    let half = f64::from(d.width / 2.0);
+    let bb = [at[0] - half, at[1], at[2] - half, at[0] + half, at[1] + f64::from(d.height), at[2] + half];
+    let unobstructed = || is_unobstructed(host, level, bb);
+    let dry = || !contains_any_liquid(host, level, bb);
+    match kind.trim_start_matches("minecraft:") {
+        // `WaterAnimal`, `Axolotl`, `Guardian`, `Strider`, `Drowned`, the nautili: entities only.
+        "squid" | "glow_squid" | "dolphin" | "axolotl" | "cod" | "salmon" | "tropical_fish" | "pufferfish" | "tadpole"
+        | "nautilus" | "zombie_nautilus" | "guardian" | "elder_guardian" | "strider" | "drowned" => unobstructed(),
+        "ravager" => dry(),
+        // `Ocelot`: above sea level, on grass or leaves.
+        "ocelot" => {
+            let feet = at.map(|c| c.floor() as i32);
+            if !(unobstructed() && dry()) || level.sea_level(host).is_some_and(|sea| feet[1] < sea) {
+                return false;
+            }
+            let below = [feet[0], feet[1] - 1, feet[2]];
+            let Some(block) = level.block(host, below) else { return false };
+            if block.id(host) == Some("minecraft:grass_block") {
+                return true;
+            }
+            let tags = host.tags();
+            Identifier::parse("minecraft:leaves")
+                .ok()
+                .and_then(|id| tags.key(&id))
+                .and_then(|key| tags.block_in_tag(block, key.typed::<BlockKey>()))
+                == Some(true)
+        }
+        _ => dry() && unobstructed(),
     }
-    crate::debug(&format!("position {:?} -> {:?}", event.pos, event.result));
+}
+
+/// `BlockGetter.containsAnyLiquid`: a non-empty fluid in any block the box touches (`floor(min)` to `ceil(max)`,
+/// exclusive).
+fn contains_any_liquid(host: &dyn Host, level: LevelRef, bb: [f64; 6]) -> bool {
+    let lo = [bb[0], bb[1], bb[2]].map(|c| c.floor() as i32);
+    let hi = [bb[3], bb[4], bb[5]].map(|c| c.ceil() as i32);
+    (lo[0]..hi[0]).any(|x| {
+        (lo[1]..hi[1]).any(|y| (lo[2]..hi[2]).any(|z| level.fluid_state(host, [x, y, z]).is_some_and(|f| !f.is_empty())))
+    })
+}
+
+/// `EntityGetter.isUnobstructed` for the fresh mob: no entity that `blocksBuilding` (a living entity other than a
+/// spectator, a boat or raft, a minecart, an end crystal, a falling block, primed TNT) overlaps the box.
+fn is_unobstructed(host: &dyn Host, level: LevelRef, bb: [f64; 6]) -> bool {
+    let mut free = true;
+    let _ = level.visit_entities_in(host, [bb[0], bb[1], bb[2]], [bb[3], bb[4], bb[5]], &mut |e| {
+        if blocks_building(host, e)
+            && e.bounding_box(host).is_some_and(|[lo, hi]| {
+                lo[0] < bb[3] && hi[0] > bb[0] && lo[1] < bb[4] && hi[1] > bb[1] && lo[2] < bb[5] && hi[2] > bb[2]
+            })
+        {
+            free = false;
+            return std::ops::ControlFlow::Break(());
+        }
+        std::ops::ControlFlow::Continue(())
+    });
+    free
+}
+
+fn blocks_building(host: &dyn Host, e: EntityRef) -> bool {
+    let Some(kind) = e.kind(host).and_then(|k| k.id(host)) else { return false };
+    let kind: &str = &kind;
+    let kind = kind.trim_start_matches("minecraft:");
+    let living = LivingRef::new(e);
+    if let Some(player) = living.player(host) {
+        return player.is_spectator(host) != Some(true);
+    }
+    if living.health(host).is_some() {
+        return true;
+    }
+    kind == "minecart"
+        || kind.ends_with("_minecart")
+        || kind.ends_with("_boat")
+        || kind.ends_with("_raft")
+        || matches!(kind, "end_crystal" | "falling_block" | "tnt")
 }
 
 // ---- Spawn eggs (`SpawnerLogicExt.setEntityId`, `ASEvents.handleUseItem`).

@@ -1,9 +1,6 @@
 {
   "replace": false,
   "values": [
-    {
-      "id": "apothic_spawners:capturing",
-      "required": false
-    }
+    "apothic_spawners:capturing"
   ]
 }
